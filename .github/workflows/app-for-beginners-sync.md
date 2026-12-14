@@ -20,12 +20,13 @@ network:
 tools:
   edit:
   bash:
-    - "node .github/scripts/app-for-beginners-sync.mjs *"
-    - "node --test .github/scripts/app-for-beginners-sync.test.mjs"
+    - "node .github/scripts/content-sync/app-for-beginners-sync.mjs *"
+    - "node --test .github/scripts/content-sync/app-for-beginners-sync.test.mjs"
     - "git status *"
     - "git diff *"
     - "git show *"
     - "git switch --detach *"
+    - "git switch -c *"
   github:
     toolsets: [repos, pull_requests]
   cache-memory: true
@@ -105,6 +106,11 @@ the latest source on this checkout so later changes update the pending PR,
 not a new review thread. Its provenance is pending, not applied to main.
 Never force-push, close PRs, or enable auto-merge.
 
+Run each shell command as a separate tool call. Do not combine commands with
+`cd`, `&&`, `;`, pipes, or redirection. The workflow runner starts at the
+repository root. If no owned PR branch exists, create one with a separate
+`git switch -c <branch-name>` command before running the import helper.
+
 If more than one owned sync PR exists, or a human PR already changes these
 course paths, report the conflict with `noop` and the PR links. Do not edit
 or close those PRs. A later run must inspect them again, not suppress changes
@@ -112,10 +118,10 @@ through a cache marker.
 
 ## 3. Make a complete, source-faithful import
 
-Run the checked-in helper from the repository root:
+Run this command by itself, with no pipe, redirection, or other command:
 
 ```bash
-node .github/scripts/app-for-beginners-sync.mjs --sha <full-source-SHA>
+node .github/scripts/content-sync/app-for-beginners-sync.mjs --sha <full-source-SHA>
 ```
 
 The helper reads all approved Markdown and all referenced image bytes at that
@@ -171,11 +177,12 @@ in the upstream repository.
 
 ## 4. Check the result and persist only pending evidence
 
-Run:
+Run each command below as a separate shell call. Do not join commands with
+pipes, redirection, or command separators:
 
 ```bash
-node --test .github/scripts/app-for-beginners-sync.test.mjs
-node .github/scripts/app-for-beginners-sync.mjs --sha <full-source-SHA> --check
+node --test .github/scripts/content-sync/app-for-beginners-sync.test.mjs
+node .github/scripts/content-sync/app-for-beginners-sync.mjs --sha <full-source-SHA> --check
 git diff --check
 git status --short
 ```

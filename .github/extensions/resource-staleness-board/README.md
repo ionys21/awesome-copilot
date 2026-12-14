@@ -20,6 +20,8 @@ This is a project customization, not a marketplace plugin.
    an isolated project child, or reuses the retained child for that resource.
    The board shows the child's ID and waits for its structured result.
 3. Inspect the rationale, concrete improvements, and native-capability comparison.
+   AI review evidence renders Markdown, including links, lists, tables and code.
+   Raw HTML is displayed as text, and images are not loaded.
    **Keep**, **Refresh**, and **Consider removal** are recommendations only.
 4. **Prepare refresh locally** or **Prepare removal locally** asks the same child
    to make and stage a focused diff, update coupled references, and validate.
@@ -204,10 +206,10 @@ and a keyboard-accessible publication confirmation dialog.
 From the repository root:
 
 ```powershell
-node --experimental-vm-modules --test eng\resource-staleness-board.test.mjs
-node --test eng\resource-staleness-preview.test.mjs eng\resource-staleness-history.test.mjs eng\resource-staleness-lifecycle.test.mjs
-node --test eng\resource-staleness-read.test.mjs eng\resource-staleness-prompt-context.test.mjs
-node --experimental-vm-modules --test eng\resource-staleness-backend.test.mjs
+node --experimental-vm-modules --test .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-board.test.mjs
+node --test .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-preview.test.mjs .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-history.test.mjs .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-lifecycle.test.mjs
+node --test .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-read.test.mjs .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-prompt-context.test.mjs
+node --experimental-vm-modules --test .github/scripts/canvas/boards/resource-staleness-board/resource-staleness-backend.test.mjs
 ```
 
 Tests use temporary local Git repositories, SDK/session doubles, and loopback

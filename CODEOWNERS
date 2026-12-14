@@ -18,11 +18,11 @@
 /hooks/ @github/awesome-copilot-content-reviewers
 /workflows/ @github/awesome-copilot-content-reviewers
 /.github/ @github/awesome-copilot-core-maintainers
-/eng/ @github/awesome-copilot-core-maintainers
 
 # Copilot workshops
 /website/**/cli-for-beginners/ @github/awesome-copilot-workshop-reviewers
 /website/**/app-for-beginners/ @github/awesome-copilot-workshop-reviewers
+/website/**/copilot-jetbrains-workshop/ @github/awesome-copilot-workshop-reviewers
 /website/**/copilot-workshops/ @github/awesome-copilot-workshop-reviewers
 
 # Specific allocations

@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer } from "./../error-handoff.mjs";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
@@ -6,6 +6,10 @@ import path from "node:path";
 const STATIC_FILES = {
     "/app.js": { file: "app.js", type: "text/javascript; charset=utf-8" },
     "/styles.css": { file: "styles.css", type: "text/css; charset=utf-8" },
+    "/review-markdown.js": { file: new URL("../../shared/review-markdown.js", import.meta.url), type: "text/javascript; charset=utf-8" },
+    "/review-focus.js": { file: new URL("../../shared/review-focus.js", import.meta.url), type: "text/javascript; charset=utf-8" },
+    "/review-markdown.css": { file: new URL("../../shared/review-markdown.css", import.meta.url), type: "text/css; charset=utf-8" },
+    "/review-checklist.js": { file: new URL("../../shared/review-checklist.js", import.meta.url), type: "text/javascript; charset=utf-8" },
 };
 
 const CSP = [
@@ -24,6 +28,7 @@ const CSP = [
 ].join("; ");
 
 const MAX_BODY = 64 * 1024;
+const REFRESH_INTERVAL_MS = 15 * 60 * 1000;
 
 export function expectedError(message, status) {
     return Object.assign(new Error(message), { publicMessage: message, status });
@@ -109,7 +114,7 @@ export async function startBoardServer({ publicDir, api }) {
 
             const asset = req.method === "GET" && STATIC_FILES[url.pathname];
             if (asset) {
-                const body = await readFile(path.join(publicDir, asset.file));
+                const body = await readFile(asset.file instanceof URL ? asset.file : path.join(publicDir, asset.file));
                 res.writeHead(200, { "Content-Type": asset.type, "Cache-Control": "no-store" });
                 res.end(body);
                 return;
@@ -155,7 +160,10 @@ export async function startBoardServer({ publicDir, api }) {
             if (!res.headersSent) {
                 const status = Number.isInteger(error?.status) ? error.status : 500;
                 if (status >= 500) reportError(api, error);
-                sendJson(res, status, { error: clientErrorMessage(error) });
+                sendJson(res, status, {
+                    error: clientErrorMessage(error),
+                    ...(error.handoff === false ? { handoff: false } : {}),
+                });
             } else {
                 reportError(api, error);
                 try {
@@ -168,9 +176,26 @@ export async function startBoardServer({ publicDir, api }) {
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     port = server.address().port;
 
+    let refreshing = false;
+    const refreshTimer = setInterval(async () => {
+        if (refreshing) return;
+        refreshing = true;
+        try {
+            await api.routes["POST /api/refresh"]({});
+        } catch (error) {
+            if (!Number.isInteger(error?.status) || error.status >= 500) reportError(api, error);
+            const frame = `event: refresh-error\ndata: ${JSON.stringify({ error: clientErrorMessage(error) })}\n\n`;
+            for (const client of sseClients) client.write(frame);
+        } finally {
+            refreshing = false;
+        }
+    }, REFRESH_INTERVAL_MS);
+    refreshTimer.unref();
+
     return {
         url: `http://127.0.0.1:${port}/`,
         async close() {
+            clearInterval(refreshTimer);
             unsubscribe();
             for (const client of sseClients) client.end();
             sseClients.clear();

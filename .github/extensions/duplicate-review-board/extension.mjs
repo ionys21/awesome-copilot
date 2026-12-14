@@ -1,22 +1,26 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { joinSession, createCanvas, CanvasError } from "@github/copilot-sdk/extension";
+import { CanvasError } from "@github/copilot-sdk/extension";
+import { joinSession as sdkJoinSession, createCanvas as sdkCreateCanvas } from "@github/copilot-sdk/extension";
+import { configureErrorHandoff } from "./error-handoff.mjs";
+const { joinSession, createCanvas } = configureErrorHandoff({ joinSession: sdkJoinSession, createCanvas: sdkCreateCanvas });
+import { createServer } from "./error-handoff.mjs";
 import { startBoardServer, expectedError } from "../open-pr-board/lib/server.mjs";
 import { BoardStore } from "./lib/state.mjs";
 import { createGitHub } from "./lib/github.mjs";
 import { Publisher } from "./lib/publish.mjs";
 import { buildReviewPrompt } from "./lib/review.mjs";
+import manifest from "./extension.json" with { type: "json" };
 
+const [canvasDeclaration] = manifest.canvases;
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
 const panels = new Map();
 const github = createGitHub();
 let store;
 let publisher;
+let ready;
 let session;
 
-const object = (properties = {}, required = []) => ({ type: "object", additionalProperties: false, properties, required });
-const identity = { number: { type: "integer", minimum: 1 }, id: { type: "string", pattern: "^[a-f0-9]{24}$" } };
-const reviewIdentity = { ...identity, queueId: { type: "string", minLength: 1 } };
 const pick = (value, fields) => Object.fromEntries(fields.filter((field) => Object.hasOwn(value, field)).map((field) => [field, value[field]]));
 function agentSnapshot(snapshot) {
     return {
@@ -86,46 +90,41 @@ const operations = {
     reconcile: ({ number, id }) => publisher.reconcile(number, id),
 };
 
-function action(name, description, inputSchema, handler) {
-    return {
-        name, description, inputSchema,
-        handler: async (ctx) => {
-            try {
-                if (!store) throw new Error("The duplicate review board is still starting.");
-                return await handler(ctx.input ?? {}, ctx);
-            } catch (error) {
-                throw new CanvasError("duplicate_board_error", error.message);
-            }
-        },
+function wrapAction(handler) {
+    return async (ctx) => {
+        try {
+            if (!store && ready) await ready;
+            if (!store) throw new Error("The duplicate review board is still starting.");
+            return await handler(ctx.input ?? {}, ctx);
+        } catch (error) {
+            throw new CanvasError("duplicate_board_error", error.message);
+        }
     };
 }
 
+const actionHandlers = {
+    get_board: wrapAction(() => agentSnapshot(store.snapshot())),
+    list_reports: wrapAction(operations.reports),
+    import_report: wrapAction(async (input) => agentSnapshot(await operations.import(input))),
+    read_resource: wrapAction(operations.resource),
+    select_report: wrapAction(async (input) => agentSnapshot(await operations.select(input))),
+    start_review: wrapAction((input, ctx) => startReview(input.number, input.id, ctx.instanceId, input.guidance)),
+    record_review: wrapAction(async (input) => agentSnapshot(await store.finish(input.number, input.id, input.queueId, input))),
+    fail_review: wrapAction(async (input) => agentSnapshot(await store.finish(input.number, input.id, input.queueId, input))),
+};
+
 session = await joinSession({
     canvases: [createCanvas({
-        id: "duplicate-review-board",
-        displayName: "Duplicate Review Board",
-        description: "Triage duplicate-resource reports locally, compare groups in background agents, and preview confirmed acceptance or consolidation actions.",
-        inputSchema: object(),
-        actions: [
-            action("get_board", "Read local reports, groups, decisions, AI reviews, and publication receipts; private notes and issue drafts are omitted.", object(), () => agentSnapshot(store.snapshot())),
-            action("list_reports", "List duplicate-review report issues without importing or changing them.", object(), operations.reports),
-            action("import_report", "Read a report from GitHub; preserve unchanged local decisions and flag changed groups. Private notes and issue drafts are omitted.", object({ number: identity.number }, ["number"]), async (input) => agentSnapshot(await operations.import(input))),
-            action("read_resource", "Read a resource file in a group from the main branch, without changing GitHub or local state.", object({
-                ...identity, path: { type: "string", minLength: 1, maxLength: 300 },
-            }, ["number", "id", "path"]), operations.resource),
-            action("select_report", "Switch to a previously imported local report, without accessing GitHub. Private notes and issue drafts are omitted.", object({ number: identity.number }, ["number"]), async (input) => agentSnapshot(await operations.select(input))),
-            action("start_review", "Dispatch a read-only comparison through a background agent only; never review in the foreground.", object({
-                ...identity, guidance: { type: "string", maxLength: 4000 },
-            }, ["number", "id"]), (input, ctx) => startReview(input.number, input.id, ctx.instanceId, input.guidance)),
-            action("record_review", "Record the exact queued background result without changing the maintainer's decision.", object({
-                ...reviewIdentity, recommendation: { type: "string", enum: ["separate", "consolidate", "deferred"] },
-                rationale: { type: "string", minLength: 1, maxLength: 16000 },
-            }, ["number", "id", "queueId", "recommendation", "rationale"]), async (input) => agentSnapshot(await store.finish(input.number, input.id, input.queueId, input))),
-            action("fail_review", "Record an explicit background-review failure for the matching queue token.", object({
-                ...reviewIdentity, error: { type: "string", minLength: 1, maxLength: 4000 },
-            }, ["number", "id", "queueId", "error"]), async (input) => agentSnapshot(await store.finish(input.number, input.id, input.queueId, input))),
-        ],
+        ...canvasDeclaration,
+        actions: canvasDeclaration.actions
+            .filter((entry) => entry.name !== "record_error_handoff")
+            .map((entry) => {
+                const handler = actionHandlers[entry.name];
+                if (!handler) throw new Error(`Missing handler for declared canvas action "${entry.name}".`);
+                return { ...entry, handler };
+            }),
         open: async (ctx) => {
+            if (!store && ready) await ready;
             if (!store) throw new CanvasError("not_ready", "The board is still starting. Retry opening it.");
             let panel = panels.get(ctx.instanceId);
             if (!panel) {
@@ -138,12 +137,14 @@ session = await joinSession({
                     try { return await handler(args); }
                     catch (error) {
                         session.log(`Duplicate board ${key}: ${error.stack ?? error}`, { level: "warning", ephemeral: true });
-                        throw expectedError(error.message, 400);
+                        throw Object.assign(expectedError(error.message, 400),
+                            { handoff: error.handoff !== false });
                     }
                 }]));
                 // This loopback token is not a trusted caller identity: same-user local agents can fetch the page and token.
                 // Keep human confirmation as UI workflow, not authorization; the SDK exposes no authenticated caller context.
                 panel = await startBoardServer({
+                    serverFactory: createServer,
                     publicDir,
                     api: {
                         snapshot: () => store.snapshot(), subscribe: (listener) => store.subscribe(listener), routes: wrapped,
@@ -163,5 +164,8 @@ session = await joinSession({
 });
 
 if (!session.workspacePath) throw new Error("Duplicate Review Board requires a session workspace for persistent local state.");
-store = await new BoardStore(path.join(session.workspacePath, "extensions", "duplicate-review-board", "state", "board.json")).load();
-publisher = new Publisher(store, github);
+ready = (async () => {
+    store = await new BoardStore(path.join(session.workspacePath, "extensions", "duplicate-review-board", "state", "board.json")).load();
+    publisher = new Publisher(store, github);
+})();
+await ready;

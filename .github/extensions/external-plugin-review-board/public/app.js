@@ -44,6 +44,8 @@ let filter = "";
 let selected = null;
 let activeTab = "review";
 const details = new Map();
+let detailGeneration = 0;
+const detailRequests = new Map();
 const pendingConfirm = { kind: null, timer: null };
 const stagedComments = new Map();
 let bulkBusy = false;
@@ -74,12 +76,13 @@ async function api(method, url, body) {
         body: body ? JSON.stringify(body) : undefined,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error ?? `Request failed (${res.status})`);
+    if (!res.ok) throw Object.assign(new Error(data.error ?? `Request failed (${res.status})`),
+        { handoff: data.handoff !== false });
     return data;
 }
 
-function toast(message, { error = false, link } = {}) {
-    const el = h("div", { class: `toast${error ? " error" : ""}`, role: error ? "alert" : "status" }, message);
+function toast(message, { error = false, handoff = error, link } = {}) {
+    const el = h("div", { class: `toast${error ? " error" : ""}`, role: error ? "alert" : "status", ...(handoff ? { "data-agent-error": "" } : {}) }, message);
     if (link) el.append(" ", h("a", { href: link, target: "_blank", rel: "noopener noreferrer" }, "View ↗"));
     ui.toasts.append(el);
     setTimeout(() => el.remove(), error ? 8000 : 5000);
@@ -253,7 +256,7 @@ async function bulkAction(columnId, kind) {
     if (kind === "reject") {
         const missing = items.filter((item) => !item.comment.trim().replace(/^\/(approve|reject)\b\s*/i, "").trim());
         if (missing.length) {
-            toast(`Stage a rejection reason for ${missing.map((item) => `#${item.number}`).join(", ")} before rejecting this column.`, { error: true });
+            toast(`Stage a rejection reason for ${missing.map((item) => `#${item.number}`).join(", ")} before rejecting this column.`, { error: true, handoff: false });
             return;
         }
     }
@@ -267,6 +270,7 @@ async function bulkAction(columnId, kind) {
     renderDrawer();
     let completed = 0;
     const failures = [];
+    let handoff = false;
     try {
         if (kind === "rereview") {
             const result = await api("POST", "/api/review", { numbers: items.map((item) => item.number) });
@@ -276,19 +280,20 @@ async function bulkAction(columnId, kind) {
         for (const item of items) {
             try {
                 if (!columnItems(columnId, kind).some((current) => current.number === item.number)) {
-                    throw new Error("Item moved, was queued, or was already actioned; review it again.");
+                    throw Object.assign(new Error("Item moved, was queued, or was already actioned; review it again."), { handoff: false });
                 }
                 await api("POST", "/api/decision", { ...item, kind });
                 completed++;
                 if (selected === item.number) closeDrawer();
             } catch (error) {
                 failures.push(`#${item.number}: ${error.message}`);
+                handoff ||= error.handoff !== false;
             }
         }
         toast(`${label}: ${completed}/${items.length} commands posted.${failures.length ? ` Failed: ${failures.join(" ")}` : ""}`,
-            { error: failures.length > 0 });
+            { error: failures.length > 0, handoff });
     } catch (error) {
-        toast(error.message, { error: true });
+        toast(error.message, { error: true, handoff: error.handoff !== false });
     } finally {
         bulkBusy = false;
         renderBoard();
@@ -371,7 +376,7 @@ async function moveItem(number, column) {
             ? `Cleared the AI review for #${number}; it will be included in the next review.`
             : `Cleared the AI review for #${number}; intake must complete before it can be reviewed again.`);
     } catch (error) {
-        toast(error.message, { error: true });
+        toast(error.message, { error: true, handoff: error.handoff !== false });
         renderBoard();
     }
 }
@@ -435,7 +440,7 @@ function renderDrawer() {
     for (const tab of ui.tabs) {
         tab.setAttribute("aria-selected", String(tab.dataset.tab === activeTab));
         if (tab.dataset.tab === "comments") {
-            const count = details.get(item.number)?.comments.length;
+            const count = details.get(item.number)?.comments?.length;
             tab.textContent = count != null ? `Comments (${count})` : "Comments";
         }
     }
@@ -446,8 +451,15 @@ function renderDrawer() {
 }
 
 function renderTab(item) {
+    return withReviewFocus(ui.drawerBody, item.number, () => renderTabContent(item));
+}
+
+function renderTabContent(item) {
     if (activeTab === "review") {
+        const focusedCheck = document.activeElement?.dataset?.checkId;
         ui.drawerBody.replaceChildren(renderReview(item));
+        if (focusedCheck) [...ui.drawerBody.querySelectorAll("[data-check-id]")]
+            .find((input) => input.dataset.checkId === focusedCheck)?.focus({ preventScroll: true });
         return;
     }
     const detail = details.get(item.number);
@@ -456,7 +468,7 @@ function renderTab(item) {
         return;
     }
     if (detail.error) {
-        ui.drawerBody.replaceChildren(h("p", { class: "notice" }, `Couldn't load issue: ${detail.error}`));
+        ui.drawerBody.replaceChildren(h("p", { class: "notice", ...(detail.handoff !== false ? { "data-agent-error": "" } : {}) }, `Couldn't load issue: ${detail.error}`));
         return;
     }
     if (activeTab === "issue") {
@@ -512,6 +524,9 @@ function renderReview(item) {
                         : "No AI review yet. Use “Perform review” or “Re-review” to have the agent assess it.",
             ),
         );
+        if (item.checklist?.length) {
+            wrapper.append(h("h3", {}, "Check next"), checklistFor(item));
+        }
         return wrapper;
     }
     const rows = [
@@ -523,13 +538,27 @@ function renderReview(item) {
         ["Contents", review.contents],
         ["Commercial", review.commercial],
         ["Rationale", review.rationale],
-        ["Check next", review.checkNext],
-        ["Suggested", review.suggestedComment ? h("code", {}, review.suggestedComment) : null],
+        ["Check next", item.checklist?.length ? checklistFor(item) : null],
+        ["Suggested", review.suggestedComment],
         ["Re-review focus", review.rereviewGuidance],
         ["Reviewed", relativeTime(review.reviewedAt)],
     ].filter(([, value]) => value);
-    wrapper.append(h("dl", { class: "review-grid" }, rows.flatMap(([label, value]) => [h("dt", {}, label), h("dd", {}, value)])));
+    wrapper.append(h("dl", { class: "review-grid" }, rows.flatMap(([label, value]) => [
+        h("dt", {}, label), h("dd", {}, typeof value === "string" ? renderReviewMarkdown(value) : value),
+    ])));
     return wrapper;
+}
+
+function checklistFor(item) {
+    return renderReviewChecklist(
+        item.checklist,
+        async (change) => {
+            const result = await api("POST", "/api/checklist", { number: item.number, ...change });
+            const current = findItem(item.number)?.checklist?.find((check) => check.id === change.checkId);
+            if (current?.revision === change.expectedRevision) Object.assign(current, result.check);
+        },
+        (error) => toast(error.message, { error: true, handoff: error.handoff !== false }),
+    );
 }
 
 function markdownBlock(html) {
@@ -571,13 +600,20 @@ function renderComment(comment) {
 
 async function loadDetail(number, { force = false } = {}) {
     if (!force && details.has(number) && !details.get(number).error) return;
+    const generation = detailGeneration;
+    const request = {};
+    detailRequests.set(number, request);
     details.delete(number);
     if (selected === number) renderDrawer();
     try {
         const data = await api(force ? "POST" : "GET", `/api/issue/${number}`);
+        if (generation !== detailGeneration || detailRequests.get(number) !== request) return;
         details.set(number, data);
     } catch (error) {
-        details.set(number, { error: error.message });
+        if (generation !== detailGeneration || detailRequests.get(number) !== request) return;
+        details.set(number, { error: error.message, handoff: error.handoff !== false });
+    } finally {
+        if (detailRequests.get(number) === request) detailRequests.delete(number);
     }
     if (selected === number) renderDrawer();
 }
@@ -674,7 +710,7 @@ async function decide(kind) {
                 ? "Request fixes needs a description of what the submitter must change."
                 : null;
     if (problem) {
-        toast(problem, { error: true });
+        toast(problem, { error: true, handoff: false });
         updatePreview();
         return;
     }
@@ -729,7 +765,7 @@ async function decide(kind) {
             if (selected === number) closeDrawer();
         }
     } catch (error) {
-        toast(error.message, { error: true });
+        toast(error.message, { error: true, handoff: error.handoff !== false });
     } finally {
         decisionBusy = false;
         if (selected === number) resetConfirm();
@@ -773,6 +809,7 @@ ui.refresh.addEventListener("click", () =>
     withBusy(ui.refresh, "Refreshing…", async () => {
         try {
             const result = await api("POST", "/api/refresh");
+            ++detailGeneration;
             details.clear();
             const parts = [`${result.total} open`];
             if (result.added.length) parts.push(`${result.added.length} new`);
@@ -781,7 +818,7 @@ ui.refresh.addEventListener("click", () =>
             toast(`Refreshed: ${parts.join(", ")}`);
             if (selected != null && activeTab !== "review") loadDetail(selected, { force: true });
         } catch (error) {
-            toast(error.message, { error: true });
+            toast(error.message, { error: true, handoff: error.handoff !== false });
         }
     }),
 );
@@ -792,7 +829,7 @@ ui.review.addEventListener("click", () =>
             const result = await api("POST", "/api/review", {});
             toast(result.message);
         } catch (error) {
-            toast(error.message, { error: true });
+            toast(error.message, { error: true, handoff: error.handoff !== false });
         }
     }),
 );
@@ -847,7 +884,7 @@ ui.rereviewPanel.addEventListener("submit", async (event) => {
         toast(result.message);
         if (selected === number) closeDrawer();
     } catch (error) {
-        toast(error.message, { error: true });
+        toast(error.message, { error: true, handoff: error.handoff !== false });
     } finally {
         ui.rereviewStart.disabled = false;
     }
@@ -883,10 +920,18 @@ document.addEventListener("keydown", (event) => {
 function connect() {
     const events = new EventSource(`/events?token=${encodeURIComponent(token)}`);
     events.addEventListener("board", (event) => {
-        board = JSON.parse(event.data);
+        const snapshot = JSON.parse(event.data);
+        const refreshed = board?.lastRefreshedAt !== snapshot.lastRefreshedAt;
+        board = snapshot;
+        if (refreshed) {
+            ++detailGeneration;
+            details.clear();
+        }
         renderBoard();
         if (selected != null) renderDrawer();
+        if (refreshed && selected != null && activeTab !== "review") loadDetail(selected, { force: true });
     });
+    events.addEventListener("refresh-error", (event) => toast(JSON.parse(event.data).error, { error: true }));
     events.addEventListener("error", () => {
         ui.meta.textContent = "Reconnecting…";
     });
